@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Lance Wine/jeux dans un bac à sable bwrap :
+# - réseau coupé par défaut (filtre seccomp : seuls AF_UNIX et AF_NETLINK
+#   sont autorisés ; indispensable pour garder les événements udev/manettes)
+# - accès uniquement au dossier ~/WineGames (prefix, jeux, home dédié)
+# - pas d'accès au vrai dossier personnel, ni à /run/docker.sock
+# - affichage X11/Wayland, audio PipeWire/Pulse et GPU exposés
+set -euo pipefail
+
+ROOT="${WINE_GAMES_ROOT:-$HOME/WineGames}"
+PREFIX="$ROOT/prefix"
+HOME_IN_SANDBOX="$ROOT/home"
+REAL_HOME="$HOME"
+NET=0
+declare -a EXTRA_MOUNTS=()
+
+usage() {
+  cat <<'EOF'
+Usage: wine-sandbox [options] -- <commande> [args...]
+
+Options :
+  -p, --prefix PATH     Prefix Wine à utiliser (défaut : ~/WineGames/prefix)
+  -r, --ro SRC DEST     Monte SRC en lecture seule dans DEST (dans le bac à sable)
+  -w, --rw SRC DEST     Monte SRC en lecture/écriture dans DEST
+  -n, --net             Autorise le réseau (désactivé par défaut)
+  -h, --help            Affiche cette aide
+
+Exemples :
+  wine-sandbox -- wine cmd /c echo OK
+  wine-sandbox --ro "$HOME/Downloads/mon_jeu" /mnt/jeu -- wine /mnt/jeu/setup.exe
+  wine-sandbox --net -- wine "C:\\Games\\AutreJeu\\jeu.exe"
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--prefix)
+      [[ $# -ge 2 ]] || { echo "Option $1: argument manquant" >&2; exit 2; }
+      PREFIX="$2"; shift 2 ;;
+    -r|--ro)
+      [[ $# -ge 3 ]] || { echo "Option $1: SRC et DEST requis" >&2; exit 2; }
+      [[ -e "$2" ]] || { echo "Source introuvable : $2" >&2; exit 2; }
+      EXTRA_MOUNTS+=(--ro-bind "$2" "$3"); shift 3 ;;
+    -w|--rw)
+      [[ $# -ge 3 ]] || { echo "Option $1: SRC et DEST requis" >&2; exit 2; }
+      [[ -e "$2" ]] || { echo "Source introuvable : $2" >&2; exit 2; }
+      EXTRA_MOUNTS+=(--bind "$2" "$3"); shift 3 ;;
+    -n|--net)
+      NET=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --)
+      shift; break ;;
+    *)
+      echo "Option inconnue : $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[[ $# -gt 0 ]] || { usage >&2; exit 2; }
+
+mkdir -p "$ROOT" "$PREFIX" "$HOME_IN_SANDBOX" "$ROOT/games"
+[[ "$PREFIX" == /* ]] || PREFIX="$PWD/$PREFIX"
+[[ "$PREFIX" == "$ROOT"/* ]] || mkdir -p "$PREFIX"
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+REAL_DISPLAY="${DISPLAY:-}"
+REAL_WAYLAND="${WAYLAND_DISPLAY:-}"
+
+declare -a MOUNTS=(
+  --ro-bind /usr /usr
+  --symlink usr/bin /bin
+  --symlink usr/lib /lib
+  --symlink usr/lib64 /lib64
+  --symlink usr/bin /sbin
+  --ro-bind /etc /etc
+  --ro-bind /sys /sys
+  --proc /proc
+  --dev /dev
+  --tmpfs /tmp
+  --tmpfs /dev/shm
+  --tmpfs /run
+  --tmpfs "$RUNTIME_DIR"
+  --bind "$ROOT" "$ROOT"
+)
+
+# Si le prefix est hors de ~/WineGames, on l'expose aussi.
+if [[ "$PREFIX" != "$ROOT"/* ]]; then
+  MOUNTS+=(--bind "$PREFIX" "$PREFIX")
+fi
+
+# GPU et audio matériel si présents
+[[ -d /dev/dri ]] && MOUNTS+=(--dev-bind /dev/dri /dev/dri)
+[[ -d /dev/snd ]] && MOUNTS+=(--dev-bind /dev/snd /dev/snd)
+for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+  [[ -e "$dev" ]] && MOUNTS+=(--dev-bind "$dev" "$dev")
+done
+
+# Affichage X11 (Xwayland)
+if [[ "$REAL_DISPLAY" =~ ^:([0-9]+) ]]; then
+  xsock="/tmp/.X11-unix/X${BASH_REMATCH[1]}"
+  if [[ -S "$xsock" ]]; then
+    MOUNTS+=(--ro-bind /tmp/.X11-unix /tmp/.X11-unix)
+  fi
+fi
+
+# Wayland
+if [[ -n "$REAL_WAYLAND" && -S "$RUNTIME_DIR/$REAL_WAYLAND" ]]; then
+  MOUNTS+=(--bind "$RUNTIME_DIR/$REAL_WAYLAND" "$RUNTIME_DIR/$REAL_WAYLAND")
+fi
+
+# Audio PipeWire / PulseAudio
+[[ -d "$RUNTIME_DIR/pulse" ]] && MOUNTS+=(--bind "$RUNTIME_DIR/pulse" "$RUNTIME_DIR/pulse")
+for f in pipewire-0 pipewire-0.lock pipewire-0-manager pipewire-0-manager.lock; do
+  [[ -e "$RUNTIME_DIR/$f" ]] && MOUNTS+=(--bind "$RUNTIME_DIR/$f" "$RUNTIME_DIR/$f")
+done
+
+# Cookie/config PulseAudio de l'utilisateur (lecture seule)
+if [[ -d "$REAL_HOME/.config/pulse" ]]; then
+  MOUNTS+=(--ro-bind "$REAL_HOME/.config/pulse" "$HOME_IN_SANDBOX/.config/pulse")
+fi
+
+# Cache de polices système
+[[ -d /var/cache/fontconfig ]] && MOUNTS+=(--ro-bind /var/cache/fontconfig /var/cache/fontconfig)
+
+# Manettes / joysticks USB : événements evdev et périphériques HID
+# (les droits d'accès sont gérés par les ACL udev/uaccess de l'hôte)
+[[ -d /dev/input ]] && MOUNTS+=(--dev-bind /dev/input /dev/input)
+for dev in /dev/hidraw*; do
+  [[ -e "$dev" ]] && MOUNTS+=(--dev-bind "$dev" "$dev")
+done
+[[ -d /run/udev ]] && MOUNTS+=(--ro-bind /run/udev /run/udev)
+
+# Montages supplémentaires demandés
+MOUNTS+=("${EXTRA_MOUNTS[@]}")
+
+declare -a NET_OPTS=()
+if [[ "$NET" -eq 0 ]]; then
+  SECCOMP_FILTER="$ROOT/bin/noinet.seccomp"
+  if [[ ! -f "$SECCOMP_FILTER" ]]; then
+    python3 "$ROOT/bin/gen-noinet-seccomp.py" "$SECCOMP_FILTER" >/dev/null
+  fi
+  exec 200<"$SECCOMP_FILTER"
+  NET_OPTS+=(--seccomp 200)
+fi
+
+# Variables nettoyées : pas d'accès aux sockets SSH/GPG/D-Bus de l'hôte
+exec env -i \
+  HOME="$HOME_IN_SANDBOX" \
+  USER="${USER:-$(id -un)}" \
+  LOGNAME="${LOGNAME:-$(id -un)}" \
+  PATH="/usr/local/bin:/usr/bin:/bin" \
+  LANG="${LANG:-C.UTF-8}" \
+  LC_ALL="${LC_ALL:-${LANG:-C.UTF-8}}" \
+  DISPLAY="$REAL_DISPLAY" \
+  WAYLAND_DISPLAY="$REAL_WAYLAND" \
+  XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+  XDG_CONFIG_HOME="$HOME_IN_SANDBOX/.config" \
+  XDG_CACHE_HOME="$HOME_IN_SANDBOX/.cache" \
+  TMPDIR="/tmp" \
+  WINEPREFIX="$PREFIX" \
+  WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}" \
+  WINEDEBUG="${WINEDEBUG:--all}" \
+  bwrap \
+    --unshare-pid \
+    --unshare-uts \
+    "${NET_OPTS[@]}" \
+    --die-with-parent \
+    --new-session \
+    "${MOUNTS[@]}" \
+    --chdir / \
+    -- "$@"

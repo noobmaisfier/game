@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mon Jeu (Wine isolé)
+Comment=Lance Mon Jeu via Wine dans un bac à sable hors réseau
+Exec=/home/nm69/WineGames/bin/play-mon-jeu
+Icon=applications-games
+Terminal=false
+Categories=Game;
